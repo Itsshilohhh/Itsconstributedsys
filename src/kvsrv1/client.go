@@ -1,11 +1,16 @@
 package kvsrv
 
 import (
+	"time"
+
 	"6.5840/kvsrv1/rpc"
 	"6.5840/kvtest1"
 	"6.5840/tester1"
 )
 
+// retryInterval is how long the Clerk waits before re-sending an RPC
+// whose request or reply was dropped by the network.
+const retryInterval = 100 * time.Millisecond
 
 type Clerk struct {
 	clnt   *tester.Clnt
@@ -29,8 +34,21 @@ func MakeClerk(clnt *tester.Clnt, server string) kvtest.IKVClerk {
 // must match the declared types of the RPC handler function's
 // arguments. Additionally, reply must be passed as a pointer.
 func (ck *Clerk) Get(key string) (string, rpc.Tversion, rpc.Err) {
-	// You will have to modify this function.
-	return "", 0, rpc.ErrNoKey
+	args := &rpc.GetArgs{Key: key}
+	for {
+		reply := &rpc.GetReply{}
+		if ok := ck.clnt.Call(ck.server, "KVServer.Get", args, reply); ok {
+			// Get doesn't modify server state, so it is always safe to
+			// retransmit.  A reply with an unexpected error is retried too.
+			if reply.Err == rpc.OK {
+				return reply.Value, reply.Version, rpc.OK
+			}
+			if reply.Err == rpc.ErrNoKey {
+				return "", 0, rpc.ErrNoKey
+			}
+		}
+		time.Sleep(retryInterval)
+	}
 }
 
 // Put updates key with value only if the version in the
@@ -51,6 +69,32 @@ func (ck *Clerk) Get(key string) (string, rpc.Tversion, rpc.Err) {
 // must match the declared types of the RPC handler function's
 // arguments. Additionally, reply must be passed as a pointer.
 func (ck *Clerk) Put(key, value string, version rpc.Tversion) rpc.Err {
-	// You will have to modify this function.
-	return rpc.ErrNoKey
+	args := &rpc.PutArgs{Key: key, Value: value, Version: version}
+	retried := false
+	for {
+		reply := &rpc.PutReply{}
+		if ok := ck.clnt.Call(ck.server, "KVServer.Put", args, reply); ok {
+			switch reply.Err {
+			case rpc.OK:
+				return rpc.OK
+			case rpc.ErrVersion:
+				// A successful Put bumps the key's version, so a re-sent
+				// Put with the old version is answered with ErrVersion.
+				// If we got that answer to a retransmission, the first
+				// RPC may have been executed, so report ErrMaybe.
+				if retried {
+					return rpc.ErrMaybe
+				}
+				return rpc.ErrVersion
+			case rpc.ErrNoKey:
+				// Keys are never deleted, and a Put with version > 0 on a
+				// missing key is never executed, so a Put that created the
+				// key would be answered with ErrVersion on a re-send, not
+				// ErrNoKey.  ErrNoKey therefore means "not executed".
+				return rpc.ErrNoKey
+			}
+		}
+		retried = true
+		time.Sleep(retryInterval)
+	}
 }
